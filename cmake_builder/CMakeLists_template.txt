@@ -1,0 +1,31 @@
+# CMakeLists.txt for a single-file C++ app
+cmake_minimum_required(VERSION 3.16)
+
+# ---- Only these two lines change per project ----
+set(APP_NAME   "__APP_NAME__")
+set(APP_SOURCE "__APP_SOURCE__")
+# ------------------------------------------------
+
+project(${APP_NAME} VERSION 1.0.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Default to an optimized build when none is specified.
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+add_executable(${APP_NAME} ${APP_SOURCE})
+
+target_compile_options(${APP_NAME} PRIVATE -Wall -Wextra -Wpedantic)
+
+# Enable link-time optimization only if the compiler supports it.
+include(CheckIPOSupported)
+check_ipo_supported(RESULT ipo_supported OUTPUT ipo_msg)
+if(ipo_supported)
+  set_property(TARGET ${APP_NAME} PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+endif()
+
+install(TARGETS ${APP_NAME} RUNTIME DESTINATION bin)

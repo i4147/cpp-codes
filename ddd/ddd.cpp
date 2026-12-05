@@ -1,0 +1,155 @@
+#include <algorithm>
+#include <filesystem>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#ifdef __unix__
+#include <sys/ioctl.h>
+#include <unistd.h>
+#endif
+
+namespace fs = std::filesystem;
+
+constexpr const char* RESET   = "\033[0m";
+constexpr const char* WHITE   = "\033[97m";
+constexpr const char* BLUE    = "\033[94m";
+constexpr const char* YELLOW  = "\033[93m";
+constexpr const char* TOTAL_COLOR = "\033[96m";
+
+struct Entry {
+    std::string name;
+    std::uintmax_t size;
+    bool isDirectory;
+};
+
+std::uintmax_t directorySize(const fs::path& path) {
+    std::uintmax_t total = 0;
+
+    try {
+        for (const auto& item : fs::recursive_directory_iterator(
+                 path, fs::directory_options::skip_permission_denied)) {
+            try {
+                if (!item.is_symlink() && item.is_regular_file()) {
+                    total += item.file_size();
+                }
+            } catch (const fs::filesystem_error&) {
+                // Skip files that cannot be accessed.
+            }
+        }
+    } catch (const fs::filesystem_error&) {
+        // Return the size accumulated so far.
+    }
+
+    return total;
+}
+
+std::string formatSize(std::uintmax_t bytes) {
+    static const char* units[] = {"B", "KB", "MB", "GB", "TB"};
+    double size = static_cast<double>(bytes);
+    int unit = 0;
+
+    while (size >= 1024.0 && unit < 4) {
+        size /= 1024.0;
+        ++unit;
+    }
+
+    std::ostringstream out;
+    if (unit == 0) {
+        out << bytes << " B";
+    } else {
+        out << std::fixed << std::setprecision(2) << size << ' ' << units[unit];
+    }
+    return out.str();
+}
+
+int terminalWidth() {
+#ifdef __unix__
+    winsize ws{};
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) {
+        return ws.ws_col;
+    }
+#endif
+    return 80;
+}
+
+int main(int argc, char* argv[]) {
+    std::vector<Entry> entries;
+    std::uintmax_t totalSize = 0;
+    const bool reverse = argc > 1 && std::string(argv[1]) == "-r";
+    try {
+        for (const auto& item : fs::directory_iterator(
+                 ".", fs::directory_options::skip_permission_denied)) {
+            try {
+                const bool isDir = item.is_directory();
+                const std::uintmax_t size =
+                    isDir ? directorySize(item.path()) : item.file_size();
+
+                totalSize += size;
+
+                std::string name = item.path().filename().string();
+                if (isDir) name += '/';
+
+                entries.push_back({name, size, isDir});
+            } catch (const fs::filesystem_error&) {
+                // Skip entries whose details cannot be read.
+            }
+        }
+    } catch (const fs::filesystem_error& e) {
+        std::cerr << "Error reading current directory: " << e.what() << '\n';
+        return 1;
+    }
+
+
+    std::sort(entries.begin(), entries.end(),
+              [reverse](const Entry& a, const Entry& b) {
+                  if (a.size != b.size) {
+                      return reverse ? a.size < b.size : a.size > b.size;
+                  }
+                  return a.name < b.name;
+              });
+
+    const int width = terminalWidth();
+    std::size_t nameWidth = 0;
+    std::size_t sizeWidth = formatSize(totalSize).size();
+
+    for (const auto& entry : entries) {
+        nameWidth = std::max(nameWidth, entry.name.size());
+        sizeWidth = std::max(sizeWidth, formatSize(entry.size).size());
+    }
+
+    // Keep the output within the terminal width where possible.
+    const std::size_t gap = 2;
+    if (nameWidth + gap + sizeWidth > static_cast<std::size_t>(width)) {
+        nameWidth = std::max<std::size_t>(
+            1, static_cast<std::size_t>(width) - gap - sizeWidth);
+    }
+
+    auto printRow = [&](const std::string& name, std::uintmax_t size,
+                        const char* nameColor, const char* sizeColor) {
+        std::string shownName = name;
+        if (shownName.size() > nameWidth) {
+            if (nameWidth >= 3) {
+                shownName = shownName.substr(0, nameWidth - 3) + "...";
+            } else {
+                shownName = shownName.substr(0, nameWidth);
+            }
+        }
+
+        std::cout << nameColor << std::left << std::setw(nameWidth)
+                  << shownName << RESET
+                  << std::string(gap, ' ')
+                  << sizeColor << std::right << std::setw(sizeWidth)
+                  << formatSize(size) << RESET << '\n';
+    };
+
+    for (const auto& entry : entries) {
+        printRow(entry.name, entry.size,
+                 entry.isDirectory ? BLUE : WHITE, YELLOW);
+    }
+
+    printRow(".", totalSize, TOTAL_COLOR, TOTAL_COLOR);
+    return 0;
+}
