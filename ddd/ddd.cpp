@@ -17,7 +17,8 @@ constexpr const char* RESET   = "\033[0m";
 constexpr const char* WHITE   = "\033[97m";
 constexpr const char* BLUE    = "\033[94m";
 constexpr const char* YELLOW  = "\033[93m";
-constexpr const char* TOTAL_COLOR = "\033[96m";
+constexpr const char* GREEN   = "\033[92m";
+constexpr const char* DIM     = "\033[2m";
 
 struct Entry {
     std::string name;
@@ -102,7 +103,6 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-
     std::sort(entries.begin(), entries.end(),
               [reverse](const Entry& a, const Entry& b) {
                   if (a.size != b.size) {
@@ -112,21 +112,35 @@ int main(int argc, char* argv[]) {
               });
 
     const int width = terminalWidth();
-    std::size_t nameWidth = 0;
-    std::size_t sizeWidth = formatSize(totalSize).size();
+    const std::string totalLabel = "total size";
 
+    // Compute the widest size string and the widest name we can afford.
+    std::size_t sizeWidth = formatSize(totalSize).size();
     for (const auto& entry : entries) {
-        nameWidth = std::max(nameWidth, entry.name.size());
         sizeWidth = std::max(sizeWidth, formatSize(entry.size).size());
     }
 
-    // Keep the output within the terminal width where possible.
-    const std::size_t gap = 2;
-    if (nameWidth + gap + sizeWidth > static_cast<std::size_t>(width)) {
-        nameWidth = std::max<std::size_t>(
-            1, static_cast<std::size_t>(width) - gap - sizeWidth);
+    // Minimum gap (dots) between name and size.
+    const std::size_t minGap = 3;
+
+    // Available space for the name = terminal width - size column - min gap.
+    std::size_t nameWidth = static_cast<std::size_t>(width);
+    if (nameWidth > sizeWidth + minGap) {
+        nameWidth -= sizeWidth + minGap;
+    } else {
+        nameWidth = 1;
     }
 
+    // But don't make the name column wider than the widest actual name
+    // (so on wide terminals the dots don't stretch unnecessarily).
+    std::size_t longestName = totalLabel.size();
+    for (const auto& entry : entries) {
+        longestName = std::max(longestName, entry.name.size());
+    }
+    nameWidth = std::min(nameWidth, longestName);
+
+    // If everything fits, the row ends exactly at `width`.
+    // Otherwise the row is longer than the terminal and will wrap.
     auto printRow = [&](const std::string& name, std::uintmax_t size,
                         const char* nameColor, const char* sizeColor) {
         std::string shownName = name;
@@ -138,11 +152,15 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        std::cout << nameColor << std::left << std::setw(nameWidth)
-                  << shownName << RESET
-                  << std::string(gap, ' ')
-                  << sizeColor << std::right << std::setw(sizeWidth)
-                  << formatSize(size) << RESET << '\n';
+        const std::size_t dots = nameWidth - shownName.size() + minGap;
+        const std::string sizeStr = formatSize(size);
+        const std::size_t pad =
+            sizeWidth > sizeStr.size() ? sizeWidth - sizeStr.size() : 0;
+
+        std::cout << nameColor << shownName << RESET
+                  << DIM << std::string(dots, '.') << RESET
+                  << std::string(pad, ' ')
+                  << sizeColor << sizeStr << RESET << '\n';
     };
 
     for (const auto& entry : entries) {
@@ -150,6 +168,6 @@ int main(int argc, char* argv[]) {
                  entry.isDirectory ? BLUE : WHITE, YELLOW);
     }
 
-    printRow(".", totalSize, TOTAL_COLOR, TOTAL_COLOR);
+    printRow(totalLabel, totalSize, GREEN, GREEN);
     return 0;
 }
