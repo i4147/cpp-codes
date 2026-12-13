@@ -37,11 +37,9 @@ std::uintmax_t directorySize(const fs::path& path) {
                     total += item.file_size();
                 }
             } catch (const fs::filesystem_error&) {
-                // Skip files that cannot be accessed.
             }
         }
     } catch (const fs::filesystem_error&) {
-        // Return the size accumulated so far.
     }
 
     return total;
@@ -95,7 +93,6 @@ int main(int argc, char* argv[]) {
 
                 entries.push_back({name, size, isDir});
             } catch (const fs::filesystem_error&) {
-                // Skip entries whose details cannot be read.
             }
         }
     } catch (const fs::filesystem_error& e) {
@@ -114,16 +111,13 @@ int main(int argc, char* argv[]) {
     const int width = terminalWidth();
     const std::string totalLabel = "total size";
 
-    // Compute the widest size string and the widest name we can afford.
     std::size_t sizeWidth = formatSize(totalSize).size();
     for (const auto& entry : entries) {
         sizeWidth = std::max(sizeWidth, formatSize(entry.size).size());
     }
 
-    // Minimum gap (dots) between name and size.
     const std::size_t minGap = 3;
 
-    // Available space for the name = terminal width - size column - min gap.
     std::size_t nameWidth = static_cast<std::size_t>(width);
     if (nameWidth > sizeWidth + minGap) {
         nameWidth -= sizeWidth + minGap;
@@ -131,16 +125,12 @@ int main(int argc, char* argv[]) {
         nameWidth = 1;
     }
 
-    // But don't make the name column wider than the widest actual name
-    // (so on wide terminals the dots don't stretch unnecessarily).
     std::size_t longestName = totalLabel.size();
     for (const auto& entry : entries) {
         longestName = std::max(longestName, entry.name.size());
     }
     nameWidth = std::min(nameWidth, longestName);
 
-    // If everything fits, the row ends exactly at `width`.
-    // Otherwise the row is longer than the terminal and will wrap.
     auto printRow = [&](const std::string& name, std::uintmax_t size,
                         const char* nameColor, const char* sizeColor) {
         std::string shownName = name;

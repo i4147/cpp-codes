@@ -1,156 +1,223 @@
-// Build: clang++ -O2 -std=c++17 fldu.cpp -o fldu
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <string>
-#include <vector>
+// lsz.cpp - directory lister with sizes, for Termux
+// Build: clang++ -std=c++17 -O3 -flto -o lsz lsz.cpp
+// Usage: ./lsz [-r] [directory]
+
 #include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <ctime>
-
 #include <dirent.h>
+#include <string>
 #include <sys/stat.h>
-#include <sys/types.h>
-#include <sys/ioctl.h>
-#include <unistd.h>
+#include <vector>
 
-#define CY "\x1b["
-#define RST "\x1b[0m"
+static const char* C_LINK = "\x1b[05;95m";
+static const char* C_FILE = "\x1b[05;97m";
+static const char* C_DIR  = "\x1b[05;94m";
+static const char* C_SIZE = "\x1b[05;96m";
+static const char* C_TIME = "\x1b[05;93m";
+static const char* C_DIM  = "\x1b[2m";
+static const char* RESET  = "\x1b[0m";
 
-static long long dir_size(const std::string& root) {
-    long long total = 0;
-    std::vector<std::string> stack{root};
-    std::string path;
+struct Item {
+    std::string name;
+    struct stat st;
+};
+
+static std::string rjust(const std::string& s, size_t w) {
+    if (s.size() >= w) return s;
+    return std::string(w - s.size(), ' ') + s;
+}
+
+static std::string fsz(uint64_t v) {
+    static const char units[] = "BKMGT";
+    int idx = (63 - __builtin_clzll(v | 1)) / 10;
+    if (idx > 4) idx = 4;
+    char buf[32];
+    if (idx == 0) {
+        std::snprintf(buf, sizeof buf, "%llu%c", (unsigned long long)v, units[0]);
+    } else {
+        double val = static_cast<double>(v) / static_cast<double>(1ULL << (10 * idx));
+        std::snprintf(buf, sizeof buf, "%.1f%c", val, units[idx]);
+    }
+    return buf;
+}
+
+static std::string fmt_time(time_t t) {
+    char buf[16];
+    struct tm tmv;
+    localtime_r(&t, &tmv);
+    std::strftime(buf, sizeof buf, "%H:%M", &tmv);
+    return buf;
+}
+
+static void split_name(const std::string& name, std::string& stem, std::string& suffix) {
+    size_t pos = name.rfind('.');
+    if (pos != std::string::npos && pos > 0) {
+        stem = name.substr(0, pos);
+        suffix = name.substr(pos);
+    } else {
+        stem = name;
+        suffix.clear();
+    }
+}
+
+// Fills the gap between the name (padded to 25 cols) and the size field
+// with dim dots, keeping the same total width as before.
+static void append_leader(std::string& out, size_t name_len) {
+    size_t gap = (name_len < 25 ? 25 - name_len : 0) + 1;
+    if (gap < 3) {
+        out.append(gap, ' ');
+        return;
+    }
+    out += ' ';
+    out += C_DIM;
+    out.append(gap - 2, '.');
+    out += RESET;
+    out += ' ';
+}
+
+// Iterative total size of a directory tree. Broken symlinks are skipped,
+// symlinks are never followed.
+static uint64_t dir_size(const std::string& root) {
+    uint64_t total = 0;
+    std::vector<std::string> stack;
+    stack.push_back(root);
+
     while (!stack.empty()) {
-        path = stack.back();
+        std::string cur = std::move(stack.back());
         stack.pop_back();
-        DIR* d = opendir(path.c_str());
-        if (!d) continue;                     // broken symlink / unreadable: skip
-        struct dirent* de;
-        while ((de = readdir(d))) {
-            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-            std::string full = path;
-            full.reserve(full.size() + 1 + strlen(de->d_name));
-            full += '/';
-            full += de->d_name;
+
+        DIR* d = opendir(cur.c_str());
+        if (!d) continue;
+
+        while (struct dirent* ent = readdir(d)) {
+            if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0)
+                continue;
+
+            std::string full = cur;
+            if (full.empty() || full.back() != '/') full += '/';
+            full += ent->d_name;
+
             struct stat st;
-            if (lstat(full.c_str(), &st) != 0) continue;   // vanished / broken: skip
-            if (S_ISREG(st.st_mode)) total += st.st_size;
-            else if (S_ISDIR(st.st_mode)) stack.push_back(full);
-            // symlinks never followed, never summed
+            if (lstat(full.c_str(), &st) != 0) continue;
+
+            if (S_ISLNK(st.st_mode)) {
+                struct stat tst;
+                if (stat(full.c_str(), &tst) != 0) continue; // broken symlink
+                continue;                                    // don't follow links
+            }
+            if (S_ISDIR(st.st_mode)) {
+                stack.push_back(full);
+            } else if (S_ISREG(st.st_mode)) {
+                total += static_cast<uint64_t>(st.st_size);
+            }
         }
         closedir(d);
     }
     return total;
 }
 
-static void fmt_size(long long sz, char* out, size_t n) {
-    const char* units[] = {"B", "K", "M", "G", "T"};
-    double f = (double)sz;
-    int u = 0;
-    while ((f >= 1024.0 || (u == 0 && f == 0)) && u < 4) {
-        if (u == 0 && f == 0) { snprintf(out, n, "0 B"); return; }
-        if (f < 1024.0) break;
-        f /= 1024.0; u++;
-    }
-    if (u == 0) snprintf(out, n, "%lld B", sz);
-    else snprintf(out, n, "%.3f %sB", f, units[u]);
-}
+// Writes one line. If size is non-null, the dot leader and size column are emitted.
+static void emit_line(std::string& out, const char* color, const std::string& label,
+                      const uint64_t* size, time_t t) {
+    out += color;
+    out += label;
+    out += RESET;
 
-static int terminal_width() {
-    struct winsize ws;
-    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0)
-        return ws.ws_col;
-    return 80;
-}
-
-// 25 = max name field, 9 = size field, 5 = time field, 3 = separators.
-// Total fixed width of a row = 25 + 9 + 5 + 3 = 42.
-static const int NAME_COLS = 25;
-static const int SIZE_COLS = 9;
-static const int TIME_COLS = 5;
-
-static void row(const char* name, const char* color, const char* size,
-                time_t ctime, int name_width, int dots, bool bold_size = true) {
-    char sz[SIZE_COLS + 1];
-    snprintf(sz, sizeof(sz), "%-*.*s", SIZE_COLS, SIZE_COLS, size);
-    char hhmm[8];
-    strftime(hhmm, sizeof(hhmm), "%H:%M", localtime(&ctime));
-
-    // Truncate the name to name_width (with "..." if it doesn't fit).
-    std::string nm(name);
-    if ((int)nm.size() > name_width) {
-        if (name_width >= 3)
-            nm = nm.substr(0, name_width - 3) + "...";
-        else
-            nm = nm.substr(0, name_width);
+    if (size) {
+        append_leader(out, label.size());
+        out += C_SIZE;
+        out += rjust(fsz(*size), 9);
+        out += RESET;
+        out += ' ';
+    } else {
+        size_t pad = label.size() < 25 ? 25 - label.size() : 0;
+        out.append(pad, ' ');
+        out += ' ';
     }
 
-    printf(CY "05;%sm%s" RST          // name (colored)
-           CY "02m%s" RST            // dimmed dots
-           " " CY "05;96m%9s" RST    // size (cyan)
-           " " CY "05;93m%s" RST     // time (yellow)
-           "\n",
-           color, nm.c_str(),
-           std::string(dots, '.').c_str(),
-           sz, hhmm);
+    out += C_TIME;
+    out += fmt_time(t);
+    out += RESET;
+    out += '\n';
 }
 
 int main(int argc, char** argv) {
     bool reverse = false;
-    for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "-r")) reverse = true;
+    const char* path = ".";
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "-r") == 0) reverse = true;
+        else path = argv[i];
+    }
 
-    const char* dir = ".";
-    DIR* d = opendir(dir);
-    if (!d) { fprintf(stderr, "cannot read %s\n", dir); return 1; }
+    DIR* d = opendir(path);
+    if (!d) {
+        std::perror(path);
+        return 1;
+    }
 
-    struct Item { std::string name; long long size; time_t ct; bool link; };
-    std::vector<Item> files, dirs;
+    std::vector<Item> links, files, dirs;
+    std::string base = path;
+    bool needs_slash = !base.empty() && base.back() != '/';
 
-    struct dirent* de;
-    while ((de = readdir(d))) {
-        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-        std::string full = std::string(dir) + "/" + de->d_name;
+    while (struct dirent* ent = readdir(d)) {
+        if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0)
+            continue;
+
+        std::string full = base;
+        if (needs_slash) full += '/';
+        full += ent->d_name;
+
         struct stat st;
-        if (lstat(full.c_str(), &st) != 0) continue;       // broken symlink: skip, no crash
-        bool link = S_ISLNK(st.st_mode);
-        if (S_ISDIR(st.st_mode))
-            dirs.push_back({de->d_name, dir_size(full), st.st_ctime, link});
-        else
-            files.push_back({de->d_name, link ? 0 : st.st_size, st.st_ctime, link});
+        if (lstat(full.c_str(), &st) != 0) continue;
+
+        if (S_ISLNK(st.st_mode)) {
+            struct stat tst;
+            if (stat(full.c_str(), &tst) != 0) continue; // broken symlink: skip
+            links.push_back({ent->d_name, st});
+        } else if (S_ISDIR(st.st_mode)) {
+            dirs.push_back({ent->d_name, st});
+        } else {
+            files.push_back({ent->d_name, st});
+        }
     }
     closedir(d);
 
-    auto bysize = [reverse](const Item& a, const Item& b) {
-        return reverse ? a.size > b.size : a.size < b.size;
+    // Files: by size, descending (reversed with -r)
+    std::stable_sort(files.begin(), files.end(), [reverse](const Item& a, const Item& b) {
+        return reverse ? a.st.st_size < b.st.st_size : a.st.st_size > b.st.st_size;
+    });
+    // Directories and links: by name
+    auto by_name = [reverse](const Item& a, const Item& b) {
+        return reverse ? a.name > b.name : a.name < b.name;
     };
-    std::sort(files.begin(), files.end(), bysize);
-    std::sort(dirs.begin(), dirs.end(), bysize);
+    std::sort(dirs.begin(), dirs.end(), by_name);
+    std::sort(links.begin(), links.end(), by_name);
 
-    // Compute the widest name (including the trailing '/' or '@').
-    int longest = 0;
-    for (auto& f : files)
-        longest = std::max(longest, (int)f.name.size() + (f.link ? 1 : 0));
-    for (auto& dr : dirs)
-        longest = std::max(longest, (int)dr.name.size() + 1);
+    std::string out;
+    out.reserve((links.size() + files.size() + dirs.size()) * 64);
 
-    const int width = terminal_width();
-    // Fixed part: size field + time field + two single-space separators.
-    const int fixed = SIZE_COLS + TIME_COLS + 2;
-    // Available space for name + dots, capped at the longest name.
-    int name_width = std::min(longest, std::max(1, width - fixed - 1));
-    int dots       = std::max(1, width - fixed - name_width - 1);
-
-    char sz[16];
-    for (auto& f : files) {
-        if (f.link) snprintf(sz, sizeof(sz), "symlink");
-        else fmt_size(f.size, sz, sizeof(sz));
-        std::string nm = f.name + (f.link ? "@" : "");
-        row(nm.c_str(), f.link ? "95" : "94", sz, f.ct, name_width, dots);
+    for (const Item& l : links) {
+        std::string label = l.name.substr(0, 24);
+        emit_line(out, C_LINK, label, nullptr, l.st.st_ctime);
     }
-    for (auto& dr : dirs) {
-        fmt_size(dr.size, sz, sizeof(sz));
-        std::string nm = dr.name + "/";
-        row(nm.c_str(), "94", sz, dr.ct, name_width, dots);
+
+    for (const Item& f : files) {
+        std::string stem, suffix;
+        split_name(f.name, stem, suffix);
+        std::string label = stem.substr(0, 20) + suffix;
+        uint64_t size = static_cast<uint64_t>(f.st.st_size);
+        emit_line(out, C_FILE, label, &size, f.st.st_ctime);
     }
+
+    for (const Item& dr : dirs) {
+        std::string label = dr.name.substr(0, 24);
+        uint64_t size = dir_size(needs_slash ? base + "/" + dr.name : base + dr.name);
+        emit_line(out, C_DIR, label, &size, dr.st.st_ctime);
+    }
+
+    std::fwrite(out.data(), 1, out.size(), stdout);
     return 0;
 }
