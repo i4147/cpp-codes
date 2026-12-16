@@ -1,10 +1,3 @@
-// move_to_target.cpp
-// Build (Termux):
-//   pkg install clang
-//   clang++ -O2 -std=c++17 -o move_to_target move_to_target.cpp
-//
-// If the linker complains about std::filesystem symbols, add -lc++fs.
-
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -23,27 +16,21 @@ namespace fs = std::filesystem;
 static std::string prog_name;
 static std::vector<std::pair<std::string, fs::path>> targets;
 
-// ---------------------------------------------------------------------------
-// Setup
-// ---------------------------------------------------------------------------
 
 static void init_targets() {
     const char* home_env = std::getenv("HOME");
     fs::path h(home_env ? home_env : "");
     targets = {
-        {"scripts archive",   h / "isaac/may/scripts"},
-        {".local bin",        h / ".local/bin"},
-        {"user site",         h / ".local/lib/python3.14/site-packages"},
-        {"text utils repo",   h / "repos/text_utils"},
-        {".cargo bin",        h / ".cargo/bin"},
+        {"scripts",   h / "isaac/may/scripts"},
+        {".local.bin",        h / ".local/bin"},
+        {"user.site",         h / ".local/lib/python3.14/site-packages"},
+        {"textutils",   h / "repos/text_utils"},
+        {".cargo.bin",        h / ".cargo/bin"},
         {"repos",             h / "repos"},
-        {"repos",             h / "projects/py/dh/src/dh/txt"},
+        {"modules",             h / "projects/py/modules"},
     };
 }
 
-// ---------------------------------------------------------------------------
-// Small helpers
-// ---------------------------------------------------------------------------
 
 static bool all_digits(const std::string& s) {
     if (s.empty()) return false;
@@ -58,16 +45,13 @@ static std::string trim(const std::string& s) {
     return s.substr(a, b - a + 1);
 }
 
-// ---------------------------------------------------------------------------
-// Help
-// ---------------------------------------------------------------------------
 
 static void print_help() {
     std::ostringstream ss;
     ss << "usage: " << prog_name << " TARGET_NUM [-f LISTFILE] [FILE ...]\n";
     ss << "       " << prog_name << " --help\n";
     ss << "\n";
-    ss << "Move files into one of the predefined target directories.\n";
+    ss << "Move files into one of these dirs.\n";
     ss << "\n";
     ss << "positional arguments:\n";
     ss << "  TARGET_NUM          number of the target directory (see TARGETS below)\n";
@@ -98,9 +82,6 @@ static void print_help() {
     std::cout << ss.str();
 }
 
-// ---------------------------------------------------------------------------
-// Target selection (mirrors choose_target)
-// ---------------------------------------------------------------------------
 
 static fs::path choose_target(const char* selector) {
     if (selector != nullptr) {
@@ -120,7 +101,6 @@ static fs::path choose_target(const char* selector) {
         std::cerr << "  " << (i + 1) << ". " << targets[i].first << "\n";
     }
     while (true) {
-        // Prompt goes to stdout (like Python's input()), matching the original.
         std::cout << "1 2 3 4 5 6 ? " << std::flush;
         std::string c;
         if (!std::getline(std::cin, c)) std::exit(1);
@@ -135,9 +115,6 @@ static fs::path choose_target(const char* selector) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Expand a single argument into concrete paths (mirrors i(a))
-// ---------------------------------------------------------------------------
 
 static std::vector<fs::path> expand_arg(const std::string& a) {
     std::error_code ec;
@@ -160,9 +137,6 @@ static std::vector<fs::path> expand_arg(const std::string& a) {
     return result;
 }
 
-// ---------------------------------------------------------------------------
-// Unique destination (stand-in for dh.unique_path)
-// ---------------------------------------------------------------------------
 
 static fs::path unique_path(const fs::path& p) {
     std::error_code ec;
@@ -179,9 +153,6 @@ static fs::path unique_path(const fs::path& p) {
     return p; // give up; caller will attempt to move anyway
 }
 
-// ---------------------------------------------------------------------------
-// Move (rename fast path, copy+delete fallback)
-// ---------------------------------------------------------------------------
 
 static bool move_path(const fs::path& src, const fs::path& dst, std::string& err) {
     std::error_code ec;
@@ -204,9 +175,6 @@ static bool move_path(const fs::path& src, const fs::path& dst, std::string& err
     return true;
 }
 
-// ---------------------------------------------------------------------------
-// main
-// ---------------------------------------------------------------------------
 
 int main(int argc, char** argv) {
     init_targets();
@@ -229,7 +197,6 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // ---- parse options (mirrors the original loop) ----
     std::vector<std::string> patterns;
     std::string listfile;
     bool has_listfile = false;
@@ -273,7 +240,6 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // ---- resolve every pattern to concrete paths ----
     std::vector<fs::path> all;
     for (const auto& p : patterns) {
         auto matches = expand_arg(p);
@@ -284,9 +250,7 @@ int main(int argc, char** argv) {
         all.insert(all.end(), matches.begin(), matches.end());
     }
 
-    // ---- move each one ----
     for (const auto& c_raw : all) {
-        // Strip trailing separators so filename() matches Python's Path.name.
         std::string cs = c_raw.string();
         while (cs.size() > 1 && cs.back() == '/') cs.pop_back();
         fs::path c(cs);

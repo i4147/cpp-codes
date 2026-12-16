@@ -13,12 +13,12 @@
 
 namespace fs = std::filesystem;
 
-constexpr const char* RESET   = "\x1b[0m";
-constexpr const char* WHITE   = "\x1b[38;5;185m";
-constexpr const char* BLUE    = "\x1b[38;5;235m";
-constexpr const char* YELLOW  = "\x1b[38;5;118m";
-constexpr const char* GREEN   = "\x1b[38;5;15m";
-constexpr const char* DIM     = "\x1b[38;5;247m";
+constexpr const char* RESET       = "\x1b[0m";
+constexpr const char* FILE_COLOR  = "\x1b[38;5;153m"; // light blue
+constexpr const char* DIR_COLOR   = "\x1b[38;5;51m";  // cyan
+constexpr const char* SIZE_COLOR  = "\x1b[38;5;213m"; // pink
+constexpr const char* TOTAL_COLOR = "\x1b[38;5;87m";  // bright cyan
+constexpr const char* DOTS_COLOR  = "\x1b[38;5;240m"; // dim blue-gray
 
 struct Entry {
     std::string name;
@@ -83,9 +83,16 @@ int main(int argc, char* argv[]) {
         for (const auto& item : fs::directory_iterator(
                  ".", fs::directory_options::skip_permission_denied)) {
             try {
-                const bool isDir = item.is_directory();
+                // is_directory() / file_size() dereference symlinks, so a
+                // link to a big file would be counted, and a link to a
+                // directory would be walked recursively. Don't follow links.
+                const bool isSymlink = item.is_symlink();
+                const bool isDir     = !isSymlink && item.is_directory();
+
                 const std::uintmax_t size =
-                    isDir ? directorySize(item.path()) : item.file_size();
+                    isSymlink ? std::uintmax_t{0}
+                              : isDir ? directorySize(item.path())
+                                      : item.file_size();
 
                 totalSize += size;
 
@@ -143,15 +150,15 @@ int main(int argc, char* argv[]) {
         const std::size_t dots = lineWidth > used ? lineWidth - used : 1;
 
         std::cout << nameColor << shownName << RESET
-                  << DIM << std::string(dots, '.') << RESET
+                  << DOTS_COLOR << std::string(dots, '.') << RESET
                   << sizeColor << sizeStr << RESET << '\n';
     };
 
     for (const auto& entry : entries) {
         printRow(entry.name, entry.size,
-                 entry.isDirectory ? BLUE : WHITE, YELLOW);
+                 entry.isDirectory ? DIR_COLOR : FILE_COLOR, SIZE_COLOR);
     }
 
-    printRow(totalLabel, totalSize, GREEN, GREEN);
+    printRow(totalLabel, totalSize, TOTAL_COLOR, TOTAL_COLOR);
     return 0;
 }

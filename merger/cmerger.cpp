@@ -19,7 +19,7 @@
 
 namespace fs = std::filesystem;
 
-static constexpr size_t MAX_CLIPBOARD_BYTES = 1024u * 1024u;
+static constexpr size_t MAX_CLIPBOARD_BYTES = 1024u * 512u;
 static constexpr const char *FILE_MARKER = "# File: ";
 
 // ---------------------------------------------------------------------------
