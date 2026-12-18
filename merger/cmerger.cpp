@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fnmatch.h>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -118,10 +119,74 @@ static std::string random_filename() {
 }
 
 // ---------------------------------------------------------------------------
+// exclude logic
+// ---------------------------------------------------------------------------
+
+struct ExcludeRules {
+    std::vector<std::string> patterns;   // globs like "*.min.js", "node_modules"
+    std::vector<std::string> path_frags; // plain substrings like "src/generated"
+
+    bool empty() const { return patterns.empty() && path_frags.empty(); }
+};
+
+static ExcludeRules g_exclude;
+
+// Does any glob in `patterns` match `name`? Uses fnmatch with FNM_PATHNAME
+// so "*" does NOT cross a '/'.
+static bool glob_match(const std::string &name, const std::string &pattern) {
+    return ::fnmatch(pattern.c_str(), name.c_str(), FNM_PATHNAME) == 0;
+}
+
+// Normalize a path-fragment: unify separators, trim leading/trailing '/'.
+static std::string normalize_frag(std::string f) {
+    std::replace(f.begin(), f.end(), '\\', '/');
+    while (!f.empty() && f.front() == '/') f.erase(f.begin());
+    while (!f.empty() && f.back()  == '/') f.pop_back();
+    return f;
+}
+
+// Return true if `p` (a file or directory) should be excluded, given `cwd`
+// so relative paths can be matched against path fragments.
+static bool matches_exclude(const fs::path &p, const fs::path &cwd) {
+    if (g_exclude.empty()) return false;
+
+    const std::string fname = p.filename().string();
+
+    // 1) filename globs: "*.lock", "README*", "generated"
+    for (const auto &pat : g_exclude.patterns)
+        if (glob_match(fname, pat)) return true;
+
+    // 2) plain path fragments against the relative path
+    if (!g_exclude.path_frags.empty()) {
+        std::string rel = display_path(p, cwd); // e.g. "src/generated/foo.cpp"
+        std::replace(rel.begin(), rel.end(), '\\', '/');
+        for (const auto &raw : g_exclude.path_frags) {
+            std::string f = normalize_frag(raw);
+            if (f.empty()) continue;
+            if (rel == f) return true;
+            // leading match: "src/generated" matches "src/generated/foo.cpp"
+            if (rel.size() > f.size() && rel.compare(0, f.size(), f) == 0 &&
+                rel[f.size()] == '/') return true;
+            // middle match: ".../src/generated/..."
+            std::string needle = "/" + f + "/";
+            if (rel.find(needle) != std::string::npos) return true;
+            // trailing match: ".../src/generated"
+            std::string suffix = "/" + f;
+            if (rel.size() >= suffix.size() &&
+                rel.compare(rel.size() - suffix.size(), suffix.size(), suffix) == 0)
+                return true;
+        }
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
 // skip logic
 // ---------------------------------------------------------------------------
 
-static bool should_skip(const fs::path &p) {
+static bool should_skip(const fs::path &p, const fs::path &cwd) {
+    if (matches_exclude(p, cwd)) return true;
+
     std::string name = p.filename().string();
     if (name.size() > 1 && name[0] == '.') return true;
 
@@ -397,16 +462,17 @@ static void write_merged_file(const fs::path &output_file,
               << " bytes) into: " << output_file.string() << "\n";
 }
 
-static void collect_in_dir(const fs::path &dir, std::vector<fs::path> &out) {
+static void collect_in_dir(const fs::path &dir, const fs::path &cwd,
+                           std::vector<fs::path> &out) {
     std::error_code ec;
     fs::directory_iterator it(dir, ec);
     if (ec) return;
     for (auto &entry : it) {
         const fs::path &p = entry.path();
-        if (should_skip(p)) continue;
+        if (should_skip(p, cwd)) continue;
         std::error_code ec2;
         if (entry.is_directory(ec2)) {
-            collect_in_dir(p, out);
+            collect_in_dir(p, cwd, out);
         } else if (entry.is_regular_file(ec2)) {
             if (!is_binary(p)) out.push_back(p);
         }
@@ -417,7 +483,7 @@ static std::vector<fs::path> collect_files(const std::vector<std::string> &input
                                            const fs::path &cwd) {
     std::vector<fs::path> result;
     if (inputs.empty()) {
-        collect_in_dir(cwd, result);
+        collect_in_dir(cwd, cwd, result);
         std::sort(result.begin(), result.end());
         return result;
     }
@@ -426,14 +492,14 @@ static std::vector<fs::path> collect_files(const std::vector<std::string> &input
         fs::path item = fs::absolute(fs::path(expanduser(in)));
         std::error_code ec;
         if (fs::is_directory(item, ec)) {
-            collect_in_dir(item, result);
+            collect_in_dir(item, cwd, result);
         } else if (fs::is_regular_file(item, ec)) {
-            if (!should_skip(item)) seen.insert(item);
+            if (!should_skip(item, cwd)) seen.insert(item);
         } else {
             std::cerr << "❌ Input not found: " << in << "\n";
         }
     }
-    for (auto &p : result) if (!should_skip(p)) seen.insert(p);
+    for (auto &p : result) if (!should_skip(p, cwd)) seen.insert(p);
     result.assign(seen.begin(), seen.end());
     std::sort(result.begin(), result.end());
     return result;
@@ -458,7 +524,7 @@ static std::vector<fs::path> merge_files_by_type(
 
     std::vector<FileContent> valid;
     for (auto &p : files) {
-        if (should_skip(p)) continue;
+        if (should_skip(p, cwd)) continue;
         std::string content;
         if (!read_file(p, content)) continue;
         if (get_extension(p) == "py") content = strip_python(content);
@@ -568,6 +634,14 @@ static std::vector<fs::path> unmerge_file(const fs::path &merged_file,
     auto flush = [&]() {
         if (current_path.empty()) return;
         fs::path target = output_dir / current_path;
+
+        // Honour -x on unmerge too: skip files whose relative path matches.
+        if (matches_exclude(target, output_dir)) {
+            buffer.clear();
+            current_path.clear();
+            return;
+        }
+
         try {
             std::error_code ec2;
             fs::create_directories(target.parent_path(), ec2);
@@ -615,6 +689,7 @@ static std::vector<fs::path> unmerge_file(const fs::path &merged_file,
 struct Args {
     std::vector<std::string> inputs;
     std::vector<std::string> extensions;
+    std::vector<std::string> excludes;
     bool group = false;
     bool write = false;
     std::string output;
@@ -624,7 +699,7 @@ struct Args {
 
 static void print_help() {
     std::cout <<
-        "usage: merger [-h] [-e EXT [EXT ...]] [-c] [-w] [-o OUTPUT] [-u] [inputs ...] [file]\n\n"
+        "usage: merger [-h] [-e EXT [EXT ...]] [-x PAT [PAT ...]] [-c] [-w] [-o OUTPUT] [-u] [inputs ...] [file]\n\n"
         "Merge one or more text files or directories. With no input, recursively\n"
         "merge text files in the current directory.\n\n"
         "positional arguments:\n"
@@ -634,6 +709,9 @@ static void print_help() {
         "  -h, --help            show this help message and exit\n"
         "  -e, --extensions E [E ...]\n"
         "                        File extensions to merge (e.g., py cpp js)\n"
+        "  -x, --exclude PAT [PAT ...]\n"
+        "                        Exclude files/dirs matching any pattern\n"
+        "                        (name globs, bare extensions, or path fragments)\n"
         "  -c, --group           Group files by extension and output multiple files in \"merged\"\n"
         "  -w, --write           Write merged output to file(s) (default: only copy to clipboard)\n"
         "  -o, --output OUTPUT   Directory in which merged output file(s) are written\n"
@@ -645,6 +723,9 @@ static void print_help() {
         "  merger -e py cpp                # Merge only .py and .cpp files\n"
         "  merger -w -c                    # Group by extension and write\n"
         "  merger -c -e py cpp             # Group .py and .cpp files by extension\n"
+        "  merger -x '*.min.js' node_modules  # Skip minified + deps\n"
+        "  merger -w -x src/generated tests   # Skip two trees\n"
+        "  merger -e py -x venv .venv         # Only .py, no virtualenvs\n"
         "  merger -u merged.txt            # Split a previously merged file\n";
 }
 
@@ -660,6 +741,19 @@ static Args parse_args(int argc, char **argv) {
             while (i < argc && (argv[i][0] != '-' || argv[i][1] == '\0')) {
                 args.extensions.push_back(argv[i]);
                 ++i;
+            }
+            continue;
+        }
+        else if (a == "-x" || a == "--exclude") {
+            ++i;
+            size_t before = args.excludes.size();
+            while (i < argc && (argv[i][0] != '-' || argv[i][1] == '\0')) {
+                args.excludes.push_back(argv[i]);
+                ++i;
+            }
+            if (args.excludes.size() == before) {
+                std::cerr << "❌ -x requires at least one pattern\n";
+                std::exit(1);
             }
             continue;
         }
@@ -688,8 +782,30 @@ static Args parse_args(int argc, char **argv) {
     return args;
 }
 
+static void build_exclude_rules(const std::vector<std::string> &excludes) {
+    g_exclude = ExcludeRules{};
+    for (const auto &pat : excludes) {
+        if (pat.find('/') != std::string::npos) {
+            // Path fragment (e.g. "src/generated")
+            g_exclude.path_frags.push_back(pat);
+        } else {
+            bool has_glob = pat.find_first_of("*?[") != std::string::npos;
+            bool has_dot  = pat.find('.') != std::string::npos;
+            if (!has_glob && !has_dot && pat.size() <= 8) {
+                // Bare token: treat as extension OR bare name
+                g_exclude.patterns.push_back("*." + pat);
+                g_exclude.patterns.push_back(pat);
+            } else {
+                g_exclude.patterns.push_back(pat);
+            }
+        }
+    }
+}
+
 static void merge_files(const Args &args) {
     fs::path cwd = fs::current_path();
+    build_exclude_rules(args.excludes);
+
     auto files = collect_files(args.inputs, cwd);
     if (files.empty()) {
         std::cout << "ℹ️  No input files found.\n";
@@ -700,6 +816,14 @@ static void merge_files(const Args &args) {
         for (size_t i = 0; i < args.extensions.size(); ++i) {
             if (i) std::cout << ", ";
             std::cout << args.extensions[i];
+        }
+        std::cout << "\n";
+    }
+    if (!args.excludes.empty()) {
+        std::cout << "🚫 Excluding: ";
+        for (size_t i = 0; i < args.excludes.size(); ++i) {
+            if (i) std::cout << ", ";
+            std::cout << args.excludes[i];
         }
         std::cout << "\n";
     }
@@ -727,6 +851,7 @@ static void merge_files(const Args &args) {
 
 int main(int argc, char **argv) {
     Args args = parse_args(argc, argv);
+    build_exclude_rules(args.excludes);
 
     if (args.unmerge) {
         std::string target = !args.file.empty() ? args.file
