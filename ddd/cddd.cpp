@@ -77,22 +77,23 @@ int terminalWidth() {
 int main(int argc, char* argv[]) {
     std::vector<Entry> entries;
     std::uintmax_t totalSize = 0;
+    // Default: smallest first, biggest last. Pass -r to reverse.
     const bool reverse = argc > 1 && std::string(argv[1]) == "-r";
 
     try {
         for (const auto& item : fs::directory_iterator(
                  ".", fs::directory_options::skip_permission_denied)) {
             try {
-                // is_directory() / file_size() dereference symlinks, so a
-                // link to a big file would be counted, and a link to a
-                // directory would be walked recursively. Don't follow links.
-                const bool isSymlink = item.is_symlink();
-                const bool isDir     = !isSymlink && item.is_directory();
+                // Skip symlinks entirely — they'd otherwise show up with size 0,
+                // and following them (via is_directory()/file_size()) could walk
+                // outside the current directory or double-count files.
+                if (item.is_symlink()) {
+                    continue;
+                }
 
+                const bool isDir = item.is_directory();
                 const std::uintmax_t size =
-                    isSymlink ? std::uintmax_t{0}
-                              : isDir ? directorySize(item.path())
-                                      : item.file_size();
+                    isDir ? directorySize(item.path()) : item.file_size();
 
                 totalSize += size;
 
@@ -111,7 +112,8 @@ int main(int argc, char* argv[]) {
     std::sort(entries.begin(), entries.end(),
               [reverse](const Entry& a, const Entry& b) {
                   if (a.size != b.size) {
-                      return reverse ? a.size < b.size : a.size > b.size;
+                      // Default: ascending (biggest last). -r flips it.
+                      return reverse ? a.size > b.size : a.size < b.size;
                   }
                   return a.name < b.name;
               });
