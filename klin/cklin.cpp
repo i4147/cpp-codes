@@ -63,19 +63,23 @@ std::uintmax_t directoryBytes(const fs::path& dir) {
 }
 
 int main(int argc, char* argv[]) {
-    bool doDelete = false;
+    bool recursiveMode = false;  // -a enables preview-by-default recursive mode
+    bool doDelete = true;        // default: actually delete
     fs::path root = fs::current_path();
     const fs::path rulesFile = "/sdcard/data/junk";
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
-        if (arg == "-r") {
-            doDelete = true;
-        } else if (arg == "-d") {
+        if (arg == "-a") {
+            recursiveMode = true;
+            doDelete = false;  // -a previews by default; -d/-r override below
+        } else if (arg == "-r" || arg == "-d") {
             doDelete = true;
         } else if (arg == "--help") {
-            std::cout << "Usage: cleanup [-d or -r] [directory]\n"
-                         "Without -d or -r, only previews matching items.\n";
+            std::cout << "Usage: cleanup [-a] [-d|-r] [directory]\n"
+                         "Default: recursively remove junk names from /sdcard/data/junk\n"
+                         "         and junk extensions under the current directory.\n"
+                         "-a: recursive scan in preview mode (nothing deleted unless -d/-r).\n";
             return 0;
         } else {
             root = arg;
@@ -101,7 +105,13 @@ int main(int argc, char* argv[]) {
         ".cache.db",
         "installed_packages_cache.txt",
         ".pydup.cache.json",
-        ".pyfmt.cache.json"
+        ".pyfmt.cache.json",
+        ".annot_cache.json"
+    };
+
+    // Directories to never descend into. Only these two.
+    const std::set<std::string> skipDirs = {
+        ".git", "lazy"
     };
 
     std::vector<Rule> rules;
@@ -126,6 +136,100 @@ int main(int argc, char* argv[]) {
                   << "; using built-in names and extensions only.\n";
     }
 
+    auto isJunkExt = [&](const std::string& lname) {
+        const auto dot = lname.rfind('.');
+        return dot != std::string::npos &&
+               junkExtensions.count(lname.substr(dot)) > 0;
+    };
+
+    std::vector<Candidate> candidates;
+
+    if (!recursiveMode) {
+        // ---------- Default mode: recursive scan from root, actually delete ----------
+        fs::recursive_directory_iterator dit(
+            root, fs::directory_options::skip_permission_denied, ec), dend;
+        for (; dit != dend; dit.increment(ec)) {
+            if (ec) {
+                ec.clear();
+                continue;
+            }
+
+            const fs::path path = dit->path();
+            const std::string lname = lower(path.filename().string());
+
+            // Do not traverse symlinks.
+            if (dit->is_symlink(ec)) {
+                dit.disable_recursion_pending();
+                continue;
+            }
+
+            const bool isDir = dit->is_directory(ec);
+
+            // Skip .git and lazy dirs entirely (don't descend, don't match).
+            if (isDir && skipDirs.count(lname)) {
+                dit.disable_recursion_pending();
+                continue;
+            }
+
+            bool matched = false;
+
+            // Rules from /sdcard/data/junk (exact name match; dir flag respected).
+            for (const auto& rule : rules) {
+                if (rule.isDir == isDir && rule.name == lname) {
+                    matched = true;
+                    break;
+                }
+            }
+
+            if (!isDir && junkNames.count(lname)) matched = true;
+            if (!isDir && isJunkExt(lname)) matched = true;
+
+            if (matched) {
+                const std::uintmax_t bytes =
+                    isDir ? directoryBytes(path) : dit->file_size(ec);
+                candidates.push_back({path, isDir, ec ? 0 : bytes});
+                ec.clear();
+
+                std::error_code relEc;
+                const fs::path rel = fs::relative(path, root, relEc);
+                std::cerr << "  " << (relEc ? path.string() : rel.string())
+                          << std::flush << '\n';
+
+                // A matching directory will be removed as a whole; don't scan inside it.
+                if (isDir) dit.disable_recursion_pending();
+            }
+        }
+
+        std::cout << "Removing:\n";
+        std::uintmax_t totalBytes = 0;
+        for (const auto& item : candidates) {
+            std::error_code relEc;
+            const fs::path rel = fs::relative(item.path, root, relEc);
+            std::cout << "  " << (relEc ? item.path.string() : rel.string()) << '\n';
+
+            std::error_code removeError;
+            if (item.isDir)
+                fs::remove_all(item.path, removeError);
+            else
+                fs::remove(item.path, removeError);
+
+            if (removeError) {
+                std::cerr << "  Failed: " << removeError.message() << '\n';
+            } else {
+                totalBytes += item.bytes;
+            }
+        }
+
+        const double kb = static_cast<double>(totalBytes) / 1024.0;
+        std::cout << "Space freed (estimated): ";
+        if (kb >= 1024.0)
+            std::cout << kb / 1024.0 << " MB\n";
+        else
+            std::cout << kb << " KB\n";
+        return 0;
+    }
+
+    // ---------- -a mode: recursive scan, preview unless -d/-r ----------
     std::atomic<bool> finished{false};
     const auto started = Clock::now();
 
@@ -141,7 +245,6 @@ int main(int argc, char* argv[]) {
         }
     });
 
-    std::vector<Candidate> candidates;
     fs::recursive_directory_iterator it(
         root, fs::directory_options::skip_permission_denied, ec), end;
 
@@ -161,6 +264,13 @@ int main(int argc, char* argv[]) {
         }
 
         const bool isDir = it->is_directory(ec);
+
+        // Skip .git and lazy directories entirely (don't descend, don't match).
+        if (isDir && skipDirs.count(name)) {
+            it.disable_recursion_pending();
+            continue;
+        }
+
         bool matched = isDir && name == "__pycache__";
 
         for (const auto& rule : rules) {
@@ -185,6 +295,12 @@ int main(int argc, char* argv[]) {
             candidates.push_back({path, isDir, ec ? 0 : bytes});
             ec.clear();
 
+            // Lively output: print relative path immediately as it's found.
+            std::error_code relEc;
+            const fs::path rel = fs::relative(path, root, relEc);
+            std::cerr << '\n' << (doDelete ? "  " : "  [would remove] ")
+                      << (relEc ? path.string() : rel.string()) << std::flush;
+
             // A matching directory will be removed as a whole; don't scan inside it.
             if (isDir) it.disable_recursion_pending();
         }
@@ -201,8 +317,11 @@ int main(int argc, char* argv[]) {
               << '\n';
 
     for (const auto& item : candidates) {
-        std::cout << (doDelete ? "  " : "  [would remove] ")
-                  << item.path.string() << '\n';
+        std::error_code relEc;
+        const fs::path rel = fs::relative(item.path, root, relEc);
+        const std::string shown = relEc ? item.path.string() : rel.string();
+
+        std::cout << (doDelete ? "  " : "  [would remove] ") << shown << '\n';
 
         if (doDelete) {
             std::error_code removeError;
